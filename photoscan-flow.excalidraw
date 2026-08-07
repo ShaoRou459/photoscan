@@ -246,6 +246,66 @@
 			"startArrowhead": null
 		},
 		{
+			"type": "arrow",
+			"id": "a1b",
+			"x": 210,
+			"y": 440,
+			"width": 0,
+			"height": 60,
+			"points": [
+				[
+					0,
+					0
+				],
+				[
+					0,
+					60
+				]
+			],
+			"endArrowhead": "arrow",
+			"version": 1,
+			"versionNonce": 1000001,
+			"index": "a9b",
+			"isDeleted": false,
+			"fillStyle": "solid",
+			"strokeWidth": 2,
+			"strokeStyle": "solid",
+			"roughness": 1,
+			"opacity": 100,
+			"angle": 0,
+			"strokeColor": "#1e1e1e",
+			"startBinding": {
+				"elementId": "scan",
+				"focus": 0,
+				"gap": 0,
+				"fixedPoint": [
+					0.5,
+					1
+				]
+			},
+			"endBinding": {
+				"elementId": "detect",
+				"focus": 0,
+				"gap": 0,
+				"fixedPoint": [
+					0.5,
+					0
+				]
+			},
+			"startArrowhead": null,
+			"groupIds": [],
+			"frameId": null,
+			"roundness": {
+				"type": 2
+			},
+			"seed": 424242,
+			"boundElements": [],
+			"updated": 1786066339632.9153,
+			"link": null,
+			"locked": false,
+			"customData": null
+		},
+		{
 			"type": "rectangle",
 			"id": "detect",
 			"x": 60,
@@ -372,7 +432,7 @@
 			"x": 210,
 			"y": 660,
 			"width": 0,
-			"height": 60,
+			"height": 100,
 			"points": [
 				[
 					0,
@@ -380,12 +440,12 @@
 				],
 				[
 					0,
-					60
+					100
 				]
 			],
 			"endArrowhead": "arrow",
-			"version": 2,
-			"versionNonce": 859626105,
+			"version": 3,
+			"versionNonce": 859626106,
 			"index": "a9",
 			"isDeleted": false,
 			"fillStyle": "solid",
@@ -491,7 +551,7 @@
 			"x": 210,
 			"y": 850,
 			"width": 0,
-			"height": 60,
+			"height": 100,
 			"points": [
 				[
 					0,
@@ -499,12 +559,12 @@
 				],
 				[
 					0,
-					60
+					100
 				]
 			],
 			"endArrowhead": "arrow",
-			"version": 2,
-			"versionNonce": 365697719,
+			"version": 3,
+			"versionNonce": 365697720,
 			"index": "aC",
 			"isDeleted": false,
 			"fillStyle": "solid",
@@ -655,7 +715,7 @@
 			"x": 210,
 			"y": 1130,
 			"width": 0,
-			"height": 60,
+			"height": 100,
 			"points": [
 				[
 					0,
@@ -663,12 +723,12 @@
 				],
 				[
 					0,
-					60
+					100
 				]
 			],
 			"endArrowhead": "arrow",
-			"version": 2,
-			"versionNonce": 758126839,
+			"version": 3,
+			"versionNonce": 758126840,
 			"index": "aG",
 			"isDeleted": false,
 			"fillStyle": "solid",
