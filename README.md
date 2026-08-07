@@ -29,11 +29,11 @@ saves.
 
 ## How it fits together
 
-![Photo Batch Scanner flow](photoscan-flow.excalidraw)
+![Photo Batch Scanner flow](photoscan-flow.png)
 
 The diagram shows the full flow: photos on the glass, one scan, photo
-detection, optional rotation, then per-photo save. Open the file in
-Obsidian or on excalidraw.com to view it.
+detection, optional rotation, then per-photo save. The editable source
+is `photoscan-flow.excalidraw`.
 
 ## Screenshots
 
