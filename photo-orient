@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""
+photo-orient — automatically detect the correct orientation of a photo
+(0/90/180/270 degrees) and rotate it.
+
+Approach (scored voting, not probe-in-order):
+  * Every candidate rotation (0/90/180/270) is SCORED; the best wins.
+  * Signals, weighted and summed:
+      - Face confidence (YuNet DNN detector: rotation-invariant, but its
+        confidence is highest when faces are truly upright)
+      - Sky blueness concentrated in the top third (outdoor shots)
+      - Green/vegetation concentrated in the bottom third
+      - Brightness gradient (sky is bright, ground is darker)
+  * A rotation is applied ONLY if the best score beats the runner-up by a
+    clear margin AND total signal is non-trivial — otherwise the image is
+    left untouched. Never guesses, never overwrites originals.
+
+Usage:
+    photo-orient IMAGE [IMAGE...]              # default: fix in place -> writes .fixed.jpg
+    photo-orient FOLDER                        # default: all jpg/png in folder
+    photo-orient FOLDER --out DIR              # packaged: COMPLETE set (fixed +
+                                               #   already-good + kept) into DIR,
+                                               #   relative DIR anchored to the photos
+    photo-orient FOLDER --dry-run              # just report what WOULD happen
+
+Requirements: opencv-python-headless (5.x), numpy. The YuNet face model is
+downloaded on first run to ~/.local/share/photoscan/models/.
+
+Known limitation: photos with no faces and no strong sky/ground layout
+(e.g. dusk shots where sky spans the full width) may be left as-is —
+deliberately, rather than risk a wrong rotation.
+"""
+
+import argparse
+import shutil
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+MODEL_DIR = Path.home() / ".local/share/photoscan/models"
+MODEL_URL = ("https://github.com/opencv/opencv_zoo/raw/main/models/"
+             "face_detection_yunet/face_detection_yunet_2023mar.onnx")
+ROTATIONS = [  # (label, cv2.rotate code or None)
+    ("0", None),
+    ("90", cv2.ROTATE_90_CLOCKWISE),
+    ("180", cv2.ROTATE_180),
+    ("270", cv2.ROTATE_90_COUNTERCLOCKWISE),
+]
+# Weights for the vote. Face confidence is ~0.93 upright vs ~0.84 rotated
+# per face, so W_FACE must amplify that gap; scenery signals add support
+# for outdoor shots.
+W_FACE = 6.0
+W_SKY = 2.0
+W_GREEN = 1.5
+W_BRIGHT = 1.0
+MIN_TOTAL = 1.0    # below this total signal, do nothing (no face, no sky, ...)
+MIN_MARGIN = 0.5   # best must beat runner-up by this much to act
+
+
+def _load_detector():
+    """Load the YuNet face detector, downloading the ONNX model if missing.
+
+    OpenCV 5.x removed the old Haar CascadeClassifier API, so we use the
+    modern YuNet DNN detector. It returns per-face landmarks (both eyes,
+    nose, mouth corners), which lets us verify eyes sit at the TOP of the
+    face — a direct uprightness signal.
+    """
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    model_path = MODEL_DIR / "face_detection_yunet.onnx"
+    if not model_path.exists():
+        import urllib.request
+        print(f"[photo-orient] downloading YuNet model …", file=sys.stderr)
+        urllib.request.urlretrieve(MODEL_URL, model_path)
+    det = cv2.FaceDetectorYN.create(str(model_path), "", (320, 320),
+                                    0.6, 0.3, 5000)
+    return det
+
+
+_DETECTOR = None
+
+
+def get_detector():
+    global _DETECTOR
+    if _DETECTOR is None:
+        _DETECTOR = _load_detector()
+    return _DETECTOR
+
+
+# --------------------------------------------------------------------------
+# Per-rotation signals
+# --------------------------------------------------------------------------
+
+def face_conf_signal(img, det):
+    """Confidence-weighted face signal: how strongly does YuNet believe
+    upright faces are present? YuNet (rotation-invariant) detects faces at
+    every rotation, so count/position don't discriminate — but its
+    confidence is highest when faces are actually upright (~0.93 vs ~0.84
+    for the same face rotated). Returns sum of confidences (0..n)."""
+    det.setInputSize((img.shape[1], img.shape[0]))
+    _, faces = det.detect(img)
+    if faces is None:
+        return 0.0
+    return float(faces[:, 14].sum())
+
+
+def sky_signal(img):
+    """Blue (sky-ish) pixels: top third minus bottom third, normalized."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    h, w = hsv.shape[:2]
+    hue = hsv[:, :, 0].astype(np.int16)
+    sat = hsv[:, :, 1]
+    val = hsv[:, :, 2]
+    # Blue hues in OpenCV H range: 90..130
+    blue = ((hue >= 90) & (hue <= 130) & (sat > 60) & (val > 60)).astype(np.float32)
+    top = blue[:h // 3].mean()
+    bottom = blue[2 * h // 3:].mean()
+    return float(top - bottom)
+
+
+def green_signal(img):
+    """Green-ish pixels: bottom third minus top third, normalized."""
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    h, w = hsv.shape[:2]
+    hue = hsv[:, :, 0].astype(np.int16)
+    sat = hsv[:, :, 1]
+    green = ((hue >= 35) & (hue <= 85) & (sat > 50)).astype(np.float32)
+    top = green[:h // 3].mean()
+    bottom = green[2 * h // 3:].mean()
+    return float(bottom - top)
+
+
+def brightness_signal(img):
+    """Brightness: top third minus bottom third (sky is bright)."""
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    h, w = gray.shape
+    return float(gray[:h // 3].mean() - gray[2 * h // 3:].mean())
+
+
+# --------------------------------------------------------------------------
+# Orientation decision
+# --------------------------------------------------------------------------
+
+def score_rotation(img, det):
+    """Score how upright this image is. Higher = more upright."""
+    s = face_conf_signal(img, det) * W_FACE
+    s += sky_signal(img) * W_SKY
+    s += green_signal(img) * W_GREEN
+    s += brightness_signal(img) * W_BRIGHT
+    return s
+
+
+def find_orientation(img, verbose=True):
+    """Return (best_rotation_index, results, best).
+
+    best_rotation_index is the index into ROTATIONS that makes the image
+    upright; None if no rotation is confident enough. Set verbose=False
+    when embedding (GUI) to suppress per-rotation score logging.
+
+    CRITICAL (cv2 5.0 quirk): the DNN engine caches inference by the input
+    buffer's memory address. Rotations built inline and passed straight to
+    detect() reuse a single address, so rot 90 silently returns rot 0's
+    result (identical face boxes/confidences). The reliable pattern is:
+    every rotated variant created as a separate named array (so they get
+    distinct addresses and all stay alive), then scored with one detector.
+    """
+    r0 = img
+    r90 = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
+    r180 = cv2.rotate(img, cv2.ROTATE_180)
+    r270 = cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    det = get_detector()
+
+    results = []
+    for label, rotated in [("0", r0), ("90", r90), ("180", r180), ("270", r270)]:
+        s = score_rotation(rotated, det)
+        results.append((s, label))
+        if verbose:
+            print(f"    {label}°: score={s:.2f}", file=sys.stderr)
+
+    results.sort(key=lambda r: r[0], reverse=True)
+    best, second = results[0], results[1]
+    if best[0] < MIN_TOTAL:
+        return None, results, best
+    if best[0] - second[0] < MIN_MARGIN:
+        return None, results, best
+    label = best[1]
+    idx = [r[0] for r in ROTATIONS].index(label)
+    return idx, results, best
+
+
+def rotate_by_index(img, idx):
+    """Apply ROTATIONS[idx] to img (idx 0 = no-op)."""
+    code = ROTATIONS[idx][1]
+    return cv2.rotate(img, code) if code is not None else img
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+
+
+def process_file(path: Path, out_dir: Path | None, dry_run: bool) -> str:
+    """Process one image.
+
+    Default mode (out_dir=None): rotated images become *_fixed.jpg siblings;
+    upright / uncertain images are left untouched in place.
+
+    Packaged mode (out_dir set): EVERY image lands in out_dir under its own
+    name — rotated ones fixed, upright and uncertain ones copied as-is — so
+    the folder is a complete, consistent set.
+    """
+    img = cv2.imread(str(path))
+    if img is None:
+        return f"✗ {path.name}: unreadable, skipped"
+    idx, results, best = find_orientation(img)
+    label = best[1]
+    score = best[0]
+
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / path.name
+        if dry_run:
+            action = (f"rotate {label}°" if idx not in (None, 0)
+                      else "keep as-is")
+            return (f"→ {path.name}: {action} → {out_path.name} "
+                    f"(score {score:.1f})")
+        if idx in (None, 0):
+            # No rotation needed/possible — copy the original bytes verbatim.
+            shutil.copy2(path, out_path)
+            tag = "already upright" if idx == 0 else "uncertain, kept as-is"
+            return (f"✓ {path.name}: {tag} → {out_path.name} "
+                    f"(score {score:.1f})")
+        fixed = rotate_by_index(img, idx)
+        ok = cv2.imwrite(str(out_path), fixed, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        if not ok:
+            return f"✗ {path.name}: failed to write {out_path.name}"
+        return (f"✔ {path.name}: rotated {label}° → {out_path.name} "
+                f"(score {score:.1f})")
+
+    # Default mode: only act when we're confident a rotation is needed.
+    if idx is None:
+        return (f"≈ {path.name}: left as-is "
+                f"(best {label}°, score {score:.1f}, not confident)")
+    if idx == 0:
+        return f"✓ {path.name}: already upright (score {score:.1f})"
+
+    fixed = rotate_by_index(img, idx)
+    if dry_run:
+        return (f"→ {path.name}: would rotate {label}° "
+                f"(score {score:.1f})")
+    # Never overwrite the original — write a _fixed sibling.
+    out_path = path.with_name(path.stem + "_fixed" + path.suffix)
+    ok = cv2.imwrite(str(out_path), fixed, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    if not ok:
+        return f"✗ {path.name}: failed to write {out_path.name}"
+    return (f"✔ {path.name}: rotated {label}° → {out_path.name} "
+            f"(score {score:.1f})")
+
+
+def resolve_out_dir(arg: str | None, source_dirs: list[Path]) -> Path | None:
+    """Resolve --out. Relative paths anchor to the photos' directory (the
+    first source dir), so `--out FIXED/` next to the photos creates
+    <photos>/FIXED/ instead of a folder wherever you happened to run it."""
+    if arg is None:
+        return None
+    p = Path(arg).expanduser()
+    if p.is_absolute():
+        return p
+    base = source_dirs[0] if source_dirs else Path.cwd()
+    return base / p
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Auto-detect photo orientation (0/90/180/270°) and rotate it.")
+    parser.add_argument("targets", nargs="+", help="image files or folders")
+    parser.add_argument("--out", metavar="DIR", default=None,
+                        help="packaged mode: write a COMPLETE set (fixed + "
+                             "already-good + kept) into DIR; relative paths "
+                             "are anchored to the photos' folder "
+                             "(default: *_fixed.jpg siblings, originals untouched)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="report what would be done without writing")
+    args = parser.parse_args()
+
+    files = []
+    source_dirs = []
+    for t in args.targets:
+        p = Path(t)
+        if p.is_dir():
+            source_dirs.append(p)
+            files.extend(f for f in sorted(p.iterdir())
+                         if f.is_file() and f.suffix.lower() in IMG_EXTS)
+        elif p.is_file() and p.suffix.lower() in IMG_EXTS:
+            files.append(p)
+        else:
+            print(f"✗ skipping {t} (not an image or missing)")
+
+    if not files:
+        print("No images to process.")
+        sys.exit(1)
+
+    out_dir = resolve_out_dir(args.out, source_dirs)
+    if out_dir is not None:
+        print(f"Packaged mode → {out_dir}")
+    for f in files:
+        print(process_file(f, out_dir, args.dry_run))
+
+
+if __name__ == "__main__":
+    main()

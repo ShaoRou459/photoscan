@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""
+photoscan — batch-scan physical photos laid out on a flatbed scanner.
+
+Workflow:
+  1. Lay several photos on the scanner glass with a little space between them.
+  2. Hit "Scan" — the whole bed is scanned once at high resolution.
+  3. Each photo is auto-detected (edge/contour detection), deskewed, cropped.
+  4. Review the preview, pick a destination folder, save as <random 16-char>.jpg
+     (names never collide with existing files, so batches append safely).
+
+Requirements: python3 + tkinter, opencv-python-headless, numpy, PIL,
+and a SANE backend (scanimage) configured for the scanner.
+"""
+
+import queue
+import re
+import secrets
+import string
+import subprocess
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+import cv2
+import numpy as np
+from PIL import Image, ImageTk
+
+APP_NAME = "Photo Batch Scanner"
+DEFAULT_DPI = 300
+MIN_AREA_FRACTION = 0.008  # smallest photo ~0.8% of bed area (filters dust/lint)
+MIN_SIDE_FRACTION = 0.04   # smallest photo side ~4% of bed height
+MAX_SIDE_FRACTION = 1.02   # ignore contours that exceed the bed
+NAME_ALPHABET = string.ascii_letters + string.digits
+NAME_LENGTH = 16
+
+# Auto-rotate delivery modes (label -> internal key)
+ROTATE_MODES = [
+    ("Rotate in place", "inplace"),
+    ("Keep original + _fixed", "both"),
+    ("Subfolder FIXED/", "subfolder"),
+]
+_ORIENT_NS = None
+
+
+def get_orientation_ns():
+    """Load photo-orient as a library for embedded auto-rotation.
+
+    Returns its module namespace (find_orientation / rotate_by_index) or
+    None if the tool isn't installed / fails to import.
+    """
+    global _ORIENT_NS
+    if _ORIENT_NS is not None:
+        return _ORIENT_NS or None
+    path = Path.home() / ".local/bin/photo-orient"
+    if not path.exists():
+        _ORIENT_NS = False
+        return None
+    try:
+        ns = {"__name__": "photo_orient", "__file__": str(path)}
+        exec(compile(path.read_text(), str(path), "exec"), ns)
+        _ORIENT_NS = ns
+    except Exception:  # noqa: BLE001
+        _ORIENT_NS = False
+        return None
+    return _ORIENT_NS
+
+
+def random_name(existing):
+    """Return a 16-char alphanumeric name not present in the `existing` set."""
+    while True:
+        name = "".join(secrets.choice(NAME_ALPHABET) for _ in range(NAME_LENGTH))
+        if name not in existing:
+            return name
+
+
+# --------------------------------------------------------------------------
+# Scanner + detection (pure logic, no GUI)
+# --------------------------------------------------------------------------
+
+def find_scanners():
+    """Return list of scanimage device names, network HP/Airscan first."""
+    try:
+        out = subprocess.run(["scanimage", "-L"], capture_output=True,
+                             text=True, timeout=25).stdout
+    except (subprocess.SubprocessError, FileNotFoundError):
+        return []
+    devices = re.findall(r"device `([^']+)'", out)
+    # Drop non-scanner devices (webcams, etc.) that SANE also lists.
+    devices = [d for d in devices if not d.lower().startswith("v4l:")]
+    if not devices:
+        return []
+
+    def rank(d):
+        s = d.lower()
+        return (0 if ("airscan" in s or "escl" in s or "hpaio" in s) else 1, d)
+    return sorted(devices, key=rank)
+
+
+def scan_to_image(device, dpi=DEFAULT_DPI, timeout=180):
+    """Scan the flatbed to an OpenCV BGR image. Raises RuntimeError on failure."""
+    def run(source_args):
+        cmd = ["scanimage", "-d", device, "--resolution", str(dpi),
+               "--format=png", "--mode=color"] + source_args
+        return subprocess.run(cmd, capture_output=True, timeout=timeout)
+
+    # Prefer explicit flatbed; retry without it (some backends reject the option).
+    p = run(["--source=Flatbed"])
+    if p.returncode != 0:
+        p = run([])
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.decode(errors="replace").strip()
+                           or f"scanimage exited {p.returncode}")
+    data = np.frombuffer(p.stdout, np.uint8)
+    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError("scanimage returned unreadable image data")
+    return img
+
+
+def detect_photos(img):
+    """
+    Detect individual photos on a scanned bed.
+
+    Photos cast thin shadows / darker edges against the (white) scanner lid,
+    so we find strong edges, dilate them into blobs, and keep big rectangular
+    ones. Returns list of cv2.minAreaRect tuples, sorted reading order.
+    """
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blur, 30, 100)
+    kernel = np.ones((7, 7), np.uint8)
+    dilated = cv2.dilate(edges, kernel, iterations=3)
+
+    contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+    h, w = gray.shape
+    min_area = h * w * MIN_AREA_FRACTION
+    min_side = h * MIN_SIDE_FRACTION
+    max_side = max(h, w) * MAX_SIDE_FRACTION
+
+    rects = []
+    for c in contours:
+        area = cv2.contourArea(c)
+        if area < min_area:
+            continue
+        rect = cv2.minAreaRect(c)
+        (cx, cy), (bw, bh), angle = rect
+        if min(bw, bh) < min_side or max(bw, bh) > max_side:
+            continue
+        # Normalize so the angle describes a small tilt ([-45, 45]) instead of
+        # a near-vertical box: minAreaRect reports the width axis's rotation in
+        # [-90, 0), so an angle < -45 means the "width" is the long side.
+        # Keyed on the ANGLE, not on bw < bh — the old bw<bh test rotated
+        # portrait photos 90 degrees when minAreaRect reported a small angle.
+        if angle < -45:
+            bw, bh = bh, bw
+            angle += 90.0
+        rects.append(((cx, cy), (bw, bh), angle))
+
+    rects.sort(key=lambda r: (round(r[0][1] / 20), r[0][0]))  # top→bottom, left→right
+    return rects
+
+
+def crop_rotated(img, rect, shrink=0.015):
+    """Crop a photo out of the scan, correcting small rotation.
+
+    `shrink` trims a fraction of the box size off each side to remove the
+    margin added by contour dilation (photo borders are white anyway, and
+    this keeps deskew corners clean).
+    """
+    (cx, cy), (bw, bh), angle = rect
+    # Shrink box toward its center.
+    bw *= (1.0 - 2 * shrink)
+    bh *= (1.0 - 2 * shrink)
+    h, w = img.shape[:2]
+    M = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
+    rotated = cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_CUBIC,
+                             borderMode=cv2.BORDER_REPLICATE)
+    x0 = max(0, int(round(cx - bw / 2)))
+    y0 = max(0, int(round(cy - bh / 2)))
+    return rotated[y0:y0 + int(round(bh)), x0:x0 + int(round(bw))]
+
+
+# --------------------------------------------------------------------------
+# GUI
+# --------------------------------------------------------------------------
+
+class PhotoScanApp(tk.Tk):
+    def __init__(self, scanners):
+        super().__init__()
+        self.title(APP_NAME)
+        self.geometry("1000x720")
+        self.minsize(760, 520)
+
+        self.scanners = scanners
+        self.scan_img = None       # full-res BGR
+        self.rects = []            # detected photo rects
+        self.preview_photo = None  # keep ImageTk reference alive
+        self.busy = False
+        self.q = queue.Queue()     # worker → UI messages
+
+        self._build_ui()
+        self.after(100, self._poll_queue)
+        self._set_status("Ready. Lay photos on the scanner glass with gaps between them.")
+        # scanimage -L can block for seconds if the scanner is asleep; don't
+        # hold up window creation. Populate the combo when it returns.
+        threading.Thread(target=self._refresh_scanners, daemon=True).start()
+
+    def _refresh_scanners(self):
+        """Fill the scanner dropdown from a background thread."""
+        try:
+            scanners = find_scanners()
+        except Exception:  # noqa: BLE001
+            scanners = []
+        self.q.put(("scanners", scanners))
+
+    # -- UI construction ---------------------------------------------------
+
+    def _build_ui(self):
+        top = ttk.Frame(self, padding=(10, 10, 10, 6))
+        top.pack(fill="x")
+
+        ttk.Label(top, text="Scanner:").pack(side="left")
+        self.device_var = tk.StringVar()
+        self.device_combo = ttk.Combobox(top, textvariable=self.device_var,
+                                         values=self.scanners, width=48,
+                                         state="readonly")
+        self.device_combo.pack(side="left", padx=(4, 12))
+        if self.scanners:
+            self.device_combo.current(0)
+        else:
+            self.device_var.set("(no scanners found)")
+
+        ttk.Label(top, text="DPI:").pack(side="left")
+        self.dpi_var = tk.StringVar(value=str(DEFAULT_DPI))
+        dpi_combo = ttk.Combobox(top, textvariable=self.dpi_var,
+                                 values=["150", "300", "600"], width=5,
+                                 state="readonly")
+        dpi_combo.pack(side="left", padx=(4, 12))
+
+        self.scan_btn = ttk.Button(top, text="Scan", command=self.on_scan)
+        self.scan_btn.pack(side="left")
+
+        self.count_var = tk.StringVar(value="")
+        ttk.Label(top, textvariable=self.count_var).pack(side="right")
+
+        # Preview area
+        body = ttk.Frame(self, padding=(10, 0, 10, 8))
+        body.pack(fill="both", expand=True)
+
+        # Right panel: processed preview of each detected photo (rotation
+        # applied when auto-rotate is on). Packed first so it owns the right
+        # strip; the main canvas takes the rest.
+        right = ttk.Frame(body, width=240)
+        right.pack(side="right", fill="y", padx=(10, 0))
+        right.pack_propagate(False)
+        ttk.Label(right, text="Processed preview").pack(anchor="w", pady=(0, 4))
+        pv_canvas = tk.Canvas(right, bg="#2a2a2a", highlightthickness=0)
+        pv_vsb = ttk.Scrollbar(right, orient="vertical", command=pv_canvas.yview)
+        pv_canvas.configure(yscrollcommand=pv_vsb.set)
+        pv_canvas.pack(side="left", fill="both", expand=True)
+        pv_vsb.pack(side="right", fill="y")
+        self.preview_inner = ttk.Frame(pv_canvas)
+        self.preview_inner_id = pv_canvas.create_window(
+            (0, 0), window=self.preview_inner, anchor="nw")
+        self.preview_inner.bind(
+            "<Configure>",
+            lambda e: pv_canvas.configure(
+                scrollregion=pv_canvas.bbox("all")))
+        pv_canvas.bind("<Configure>", lambda e: pv_canvas.itemconfig(
+            self.preview_inner_id, width=e.width))
+        self.preview_photos = []  # keep ImageTk references alive
+        ttk.Label(self.preview_inner, text="Scan to see previews",
+                  foreground="#888").pack(padx=8, pady=20)
+
+        canvas_frame = ttk.Frame(body)
+        canvas_frame.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(canvas_frame, bg="#303030",
+                                highlightthickness=0)
+        vsb = ttk.Scrollbar(canvas_frame, orient="vertical", command=self.canvas.yview)
+        hsb = ttk.Scrollbar(canvas_frame, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        canvas_frame.rowconfigure(0, weight=1)
+        canvas_frame.columnconfigure(0, weight=1)
+
+        # Bottom bar
+        bottom = ttk.Frame(self, padding=(10, 0, 10, 10))
+        bottom.pack(fill="x")
+        self.save_btn = ttk.Button(bottom, text="Save Photos to Folder…",
+                                   command=self.on_save, state="disabled")
+        self.save_btn.pack(side="left")
+
+        # Auto-rotate toggle + delivery method
+        self.rotate_var = tk.BooleanVar(value=False)
+        self.rotate_chk = ttk.Checkbutton(
+            bottom, text="Auto-rotate", variable=self.rotate_var,
+            command=self._on_rotate_toggle)
+        self.rotate_chk.pack(side="left", padx=(16, 4))
+        self.rotate_mode_var = tk.StringVar(value=ROTATE_MODES[0][1])
+        self.rotate_combo = ttk.Combobox(
+            bottom, textvariable=self.rotate_mode_var,
+            values=[label for label, _ in ROTATE_MODES],
+            width=22, state="disabled")
+        self.rotate_combo.pack(side="left", padx=(0, 12))
+
+        self.status_var = tk.StringVar()
+        ttk.Label(bottom, textvariable=self.status_var,
+                  foreground="#666").pack(side="left", padx=12)
+
+    def _on_rotate_toggle(self):
+        """Enable/disable the delivery-method dropdown with the checkbox."""
+        enabled = self.rotate_var.get() and get_orientation_ns() is not None
+        self.rotate_combo.config(state="readonly" if enabled else "disabled")
+        if self.rotate_var.get() and get_orientation_ns() is None:
+            self._set_status("Auto-rotate unavailable — photo-orient not found.")
+        # Re-render the per-photo previews to show with/without rotation.
+        self._render_previews()
+
+    def _render_previews(self):
+        """Rebuild the right-hand processed previews (async — face detection
+        is slow, so run it off the UI thread and render via the queue)."""
+        if self.scan_img is None or not self.rects:
+            return
+        do_rotate = bool(self.rotate_var.get())
+        orient_ns = get_orientation_ns() if do_rotate else None
+
+        def work():
+            items = []
+            for i, rect in enumerate(self.rects, 1):
+                crop = crop_rotated(self.scan_img, rect)
+                note = "as-is"
+                if orient_ns is not None:
+                    probe = crop
+                    h, w = probe.shape[:2]
+                    if max(h, w) > 1200:
+                        s = 1200 / max(h, w)
+                        probe = cv2.resize(probe, (int(w * s), int(h * s)))
+                    idx, _, best = orient_ns["find_orientation"](probe, verbose=False)
+                    if idx not in (None, 0):
+                        crop = orient_ns["rotate_by_index"](crop, idx)
+                        note = f"rot {best[1]}°"
+                # Fit the thumb to the panel width (~210px).
+                h, w = crop.shape[:2]
+                scale = min(210 / w, 150 / h, 1.0)
+                disp = cv2.resize(crop, (max(1, int(w * scale)),
+                                         max(1, int(h * scale))),
+                                  interpolation=cv2.INTER_AREA)
+                disp = cv2.cvtColor(disp, cv2.COLOR_BGR2RGB)
+                items.append((i, note, disp))
+            self.q.put(("previews", items))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # -- helpers -----------------------------------------------------------
+
+    def _set_status(self, text):
+        self.status_var.set(text)
+
+    def _set_busy(self, busy):
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        self.scan_btn.config(state=state)
+        self.device_combo.config(state="disabled" if busy else "readonly")
+
+    def _poll_queue(self):
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                try:
+                    self._handle_message(kind, payload)
+                except Exception as e:  # noqa: BLE001 — never let one bad message kill the loop
+                    self._set_busy(False)
+                    self._set_status(f"Error: {e}")
+                    import traceback
+                    traceback.print_exc()
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_queue)
+
+    def _handle_message(self, kind, payload):
+        if kind == "scan_done":
+            self.scan_img, self.rects = payload
+            self._show_preview()
+            self._render_previews()
+            self._set_busy(False)
+            n = len(self.rects)
+            self.count_var.set(f"{n} photo{'s' if n != 1 else ''} detected")
+            if n == 0:
+                self._set_status("No photos found — check placement/lighting, adjust DPI, retry.")
+                self.save_btn.config(state="disabled")
+            else:
+                self._set_status("Review the preview, then save.")
+                self.save_btn.config(state="normal")
+        elif kind == "scan_error":
+            self._set_busy(False)
+            self.count_var.set("")
+            self._set_status("Scan failed.")
+            messagebox.showerror(APP_NAME, payload)
+        elif kind == "saved":
+            self._set_busy(False)
+            self._set_status(payload)
+            messagebox.showinfo(APP_NAME, payload)
+        elif kind == "save_error":
+            self._set_busy(False)
+            self._set_status("Save failed.")
+            messagebox.showerror(APP_NAME, payload)
+        elif kind == "scanners":
+            self.scanners = payload
+            if payload:
+                self.device_combo.config(values=payload)
+                self.device_var.set(payload[0])
+            else:
+                self.device_var.set("(no scanners found)")
+        elif kind == "previews":
+            self._show_thumbnails(payload)
+
+    def _show_thumbnails(self, items):
+        """Render processed preview thumbnails into the right panel."""
+        for w in self.preview_inner.winfo_children():
+            w.destroy()
+        self.preview_photos = []
+        for i, note, disp in items:
+            frame = ttk.Frame(self.preview_inner)
+            frame.pack(fill="x", padx=6, pady=4)
+            photo = ImageTk.PhotoImage(Image.fromarray(disp))
+            self.preview_photos.append(photo)  # keep alive
+            ttk.Label(frame, image=photo).pack()
+            ttk.Label(frame, text=f"#{i} — {note}",
+                      foreground="#aaa").pack()
+
+    def _show_preview(self):
+        """Draw a downscaled preview with detected-photo boxes overlaid."""
+        img = self.scan_img.copy()
+        for (cx, cy), (bw, bh), angle in self.rects:
+            box = cv2.boxPoints(((cx, cy), (bw, bh), angle))
+            thickness = max(3, int(bw) // 400)
+            cv2.drawContours(img, [np.int32(box)], 0, (0, 220, 60), thickness)
+
+        h, w = img.shape[:2]
+        max_w, max_h = 900, 560
+        scale = min(max_w / w, max_h / h, 1.0)
+        disp = cv2.resize(img, (int(w * scale), int(h * scale)),
+                          interpolation=cv2.INTER_AREA)
+        disp = cv2.cvtColor(disp, cv2.COLOR_BGR2RGB)
+        self.preview_photo = ImageTk.PhotoImage(Image.fromarray(disp))
+        self.canvas.delete("all")
+        self.canvas.create_image(0, 0, image=self.preview_photo, anchor="nw")
+        self.canvas.config(scrollregion=(0, 0, disp.shape[1], disp.shape[0]))
+
+    # -- actions -----------------------------------------------------------
+
+    def on_scan(self):
+        if self.busy:
+            return
+        device = self.device_var.get()
+        if not self.scanners or device.startswith("(no"):
+            messagebox.showerror(APP_NAME, "No scanner available. Install/enable SANE first.")
+            return
+        try:
+            dpi = int(self.dpi_var.get())
+        except ValueError:
+            dpi = DEFAULT_DPI
+        self._set_busy(True)
+        self.count_var.set("")
+        self.save_btn.config(state="disabled")
+        self._set_status(f"Scanning at {dpi} DPI… (this can take a minute)")
+
+        def work():
+            try:
+                img = scan_to_image(device, dpi)
+                rects = detect_photos(img)
+                self.q.put(("scan_done", (img, rects)))
+            except Exception as e:  # noqa: BLE001 — surface any failure to the UI
+                self.q.put(("scan_error", str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_save(self):
+        if self.scan_img is None or not self.rects:
+            return
+        folder = filedialog.askdirectory(title="Choose folder to save photos into")
+        if not folder:
+            return
+
+        do_rotate = bool(self.rotate_var.get())
+        # Combo holds a display label; map back to the internal key.
+        mode_label = self.rotate_mode_var.get()
+        mode = dict((lbl, key) for lbl, key in ROTATE_MODES).get(mode_label, "inplace")
+        orient_ns = get_orientation_ns() if do_rotate else None
+
+        self._set_busy(True)
+        self._set_status("Saving…")
+
+        def work():
+            out = Path(folder)
+            out.mkdir(parents=True, exist_ok=True)
+            if mode == "subfolder":
+                out = out / "FIXED"
+                out.mkdir(parents=True, exist_ok=True)
+            # Names already on disk (any extension) + names used this batch.
+            existing = {p.stem for p in out.iterdir() if p.is_file()}
+            count = 0
+            rotated = 0
+            errors = []
+            for rect in self.rects:
+                try:
+                    crop = crop_rotated(self.scan_img, rect)
+                    original = crop
+                    label = None
+                    if orient_ns is not None:
+                        # Downscale for fast detection; rotation is scale-agnostic.
+                        probe = crop
+                        h, w = probe.shape[:2]
+                        if max(h, w) > 1200:
+                            s = 1200 / max(h, w)
+                            probe = cv2.resize(probe, (int(w * s), int(h * s)))
+                        idx, _, best = orient_ns["find_orientation"](probe, verbose=False)
+                        if idx not in (None, 0):
+                            crop = orient_ns["rotate_by_index"](crop, idx)
+                            label = best[1]
+                            rotated += 1
+                    rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+                    name = random_name(existing)
+                    existing.add(name)  # reserve it (collision-safe within batch)
+                    path = out / f"{name}.jpg"
+                    if mode == "both" and label is not None:
+                        # Rotated version keeps the name; the unrotated
+                        # original is saved as <name>_orig.jpg (matches the
+                        # photo-orient CLI's *_fixed sibling convention).
+                        rgb_orig = cv2.cvtColor(original, cv2.COLOR_BGR2RGB)
+                        orig_name = name + "_orig"
+                        existing.add(orig_name)
+                        Image.fromarray(rgb_orig).save(
+                            out / f"{orig_name}.jpg", quality=95)
+                    Image.fromarray(rgb).save(path, quality=95)
+                    count += 1
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"photo: {e}")
+            msg = f"Saved {count} photo{'s' if count != 1 else ''} to {out}"
+            if orient_ns is not None:
+                msg += f" ({rotated} auto-rotated)"
+            if errors:
+                msg += "\n\nSkipped:\n" + "\n".join(errors)
+            self.q.put(("saved", msg))
+
+        threading.Thread(target=work, daemon=True).start()
+
+
+def main():
+    # Scanner discovery runs in a background thread (see __init__), so the
+    # window appears instantly even if scanimage -L is slow.
+    app = PhotoScanApp([])
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
