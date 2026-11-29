@@ -13,11 +13,11 @@ Approach (scored voting, not probe-in-order):
       - Brightness gradient (sky is bright, ground is darker)
   * A rotation is applied ONLY if the best score beats the runner-up by a
     clear margin AND total signal is non-trivial — otherwise the image is
-    left untouched. Never guesses, never overwrites originals.
+    left untouched.
 
 Usage:
-    photo-orient IMAGE [IMAGE...]              # default: fix in place -> writes .fixed.jpg
-    photo-orient FOLDER                        # default: all jpg/png in folder
+    photo-orient IMAGE [IMAGE...]              # default: writes a _fixed sibling
+    photo-orient FOLDER                        # supported images in the folder
     photo-orient FOLDER --out DIR              # packaged: COMPLETE set (fixed +
                                                #   already-good + kept) into DIR,
                                                #   relative DIR anchored to the photos
@@ -73,9 +73,8 @@ def _load_detector():
         import urllib.request
         print(f"[photo-orient] downloading YuNet model …", file=sys.stderr)
         urllib.request.urlretrieve(MODEL_URL, model_path)
-    det = cv2.FaceDetectorYN.create(str(model_path), "", (320, 320),
-                                    0.6, 0.3, 5000)
-    return det
+    return cv2.FaceDetectorYN.create("onnx", model_path.read_bytes(), b"", (320, 320),
+                                     0.6, 0.3, 5000)
 
 
 _DETECTOR = None
@@ -202,6 +201,17 @@ def rotate_by_index(img, idx):
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 
 
+def write_image(path: Path, image) -> bool:
+    # Let Python handle filenames, including Unicode paths on Windows.
+    try:
+        ok, encoded = cv2.imencode(path.suffix, image, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        if ok:
+            path.write_bytes(encoded.tobytes())
+        return ok
+    except (OSError, cv2.error):
+        return False
+
+
 def process_file(path: Path, out_dir: Path | None, dry_run: bool) -> str:
     """Process one image.
 
@@ -212,7 +222,11 @@ def process_file(path: Path, out_dir: Path | None, dry_run: bool) -> str:
     name — rotated ones fixed, upright and uncertain ones copied as-is — so
     the folder is a complete, consistent set.
     """
-    img = cv2.imread(str(path))
+    try:
+        data = path.read_bytes()
+        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
+    except (OSError, cv2.error):
+        img = None
     if img is None:
         return f"✗ {path.name}: unreadable, skipped"
     idx, results, best = find_orientation(img)
@@ -220,13 +234,13 @@ def process_file(path: Path, out_dir: Path | None, dry_run: bool) -> str:
     score = best[0]
 
     if out_dir is not None:
-        out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / path.name
         if dry_run:
             action = (f"rotate {label}°" if idx not in (None, 0)
                       else "keep as-is")
             return (f"→ {path.name}: {action} → {out_path.name} "
                     f"(score {score:.1f})")
+        out_dir.mkdir(parents=True, exist_ok=True)
         if idx in (None, 0):
             # No rotation needed/possible — copy the original bytes verbatim.
             shutil.copy2(path, out_path)
@@ -234,8 +248,7 @@ def process_file(path: Path, out_dir: Path | None, dry_run: bool) -> str:
             return (f"✓ {path.name}: {tag} → {out_path.name} "
                     f"(score {score:.1f})")
         fixed = rotate_by_index(img, idx)
-        ok = cv2.imwrite(str(out_path), fixed, [cv2.IMWRITE_JPEG_QUALITY, 95])
-        if not ok:
+        if not write_image(out_path, fixed):
             return f"✗ {path.name}: failed to write {out_path.name}"
         return (f"✔ {path.name}: rotated {label}° → {out_path.name} "
                 f"(score {score:.1f})")
@@ -253,8 +266,7 @@ def process_file(path: Path, out_dir: Path | None, dry_run: bool) -> str:
                 f"(score {score:.1f})")
     # Never overwrite the original — write a _fixed sibling.
     out_path = path.with_name(path.stem + "_fixed" + path.suffix)
-    ok = cv2.imwrite(str(out_path), fixed, [cv2.IMWRITE_JPEG_QUALITY, 95])
-    if not ok:
+    if not write_image(out_path, fixed):
         return f"✗ {path.name}: failed to write {out_path.name}"
     return (f"✔ {path.name}: rotated {label}° → {out_path.name} "
             f"(score {score:.1f})")
@@ -311,4 +323,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     main()

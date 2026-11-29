@@ -9,15 +9,14 @@ Workflow:
   4. Review the preview, pick a destination folder, save as <random 16-char>.jpg
      (names never collide with existing files, so batches append safely).
 
-Requirements: python3 + tkinter, opencv-python-headless, numpy, PIL,
-and a SANE backend (scanimage) configured for the scanner.
+Requirements: Python with Tkinter, OpenCV, NumPy, Pillow, and a flatbed
+with a Windows WIA driver or configured through SANE on macOS/Linux.
 """
 
 import queue
-import re
 import secrets
 import string
-import subprocess
+import sys
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -26,6 +25,8 @@ from tkinter import filedialog, messagebox, ttk
 import cv2
 import numpy as np
 from PIL import Image, ImageTk
+
+from scanner import find_scanners, scan_to_image
 
 APP_NAME = "Photo Batch Scanner"
 DEFAULT_DPI = 300
@@ -53,13 +54,13 @@ def get_orientation_ns():
     global _ORIENT_NS
     if _ORIENT_NS is not None:
         return _ORIENT_NS or None
-    path = Path.home() / ".local/bin/photo-orient"
-    if not path.exists():
+    path = Path(__file__).resolve().with_name("photo-orient")
+    if not path.is_file():
         _ORIENT_NS = False
         return None
     try:
         ns = {"__name__": "photo_orient", "__file__": str(path)}
-        exec(compile(path.read_text(), str(path), "exec"), ns)
+        exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), ns)
         _ORIENT_NS = ns
     except Exception:  # noqa: BLE001
         _ORIENT_NS = False
@@ -76,48 +77,8 @@ def random_name(existing):
 
 
 # --------------------------------------------------------------------------
-# Scanner + detection (pure logic, no GUI)
+# Photo detection
 # --------------------------------------------------------------------------
-
-def find_scanners():
-    """Return list of scanimage device names, network HP/Airscan first."""
-    try:
-        out = subprocess.run(["scanimage", "-L"], capture_output=True,
-                             text=True, timeout=25).stdout
-    except (subprocess.SubprocessError, FileNotFoundError):
-        return []
-    devices = re.findall(r"device `([^']+)'", out)
-    # Drop non-scanner devices (webcams, etc.) that SANE also lists.
-    devices = [d for d in devices if not d.lower().startswith("v4l:")]
-    if not devices:
-        return []
-
-    def rank(d):
-        s = d.lower()
-        return (0 if ("airscan" in s or "escl" in s or "hpaio" in s) else 1, d)
-    return sorted(devices, key=rank)
-
-
-def scan_to_image(device, dpi=DEFAULT_DPI, timeout=180):
-    """Scan the flatbed to an OpenCV BGR image. Raises RuntimeError on failure."""
-    def run(source_args):
-        cmd = ["scanimage", "-d", device, "--resolution", str(dpi),
-               "--format=png", "--mode=color"] + source_args
-        return subprocess.run(cmd, capture_output=True, timeout=timeout)
-
-    # Prefer explicit flatbed; retry without it (some backends reject the option).
-    p = run(["--source=Flatbed"])
-    if p.returncode != 0:
-        p = run([])
-    if p.returncode != 0:
-        raise RuntimeError(p.stderr.decode(errors="replace").strip()
-                           or f"scanimage exited {p.returncode}")
-    data = np.frombuffer(p.stdout, np.uint8)
-    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-    if img is None:
-        raise RuntimeError("scanimage returned unreadable image data")
-    return img
-
 
 def detect_photos(img):
     """
@@ -204,16 +165,16 @@ class PhotoScanApp(tk.Tk):
         self._build_ui()
         self.after(100, self._poll_queue)
         self._set_status("Ready. Lay photos on the scanner glass with gaps between them.")
-        # scanimage -L can block for seconds if the scanner is asleep; don't
-        # hold up window creation. Populate the combo when it returns.
+        # Scanner discovery can take seconds, so keep it off the GUI thread.
         threading.Thread(target=self._refresh_scanners, daemon=True).start()
 
     def _refresh_scanners(self):
         """Fill the scanner dropdown from a background thread."""
         try:
             scanners = find_scanners()
-        except Exception:  # noqa: BLE001
-            scanners = []
+        except Exception as error:
+            self.q.put(("scanner_error", str(error)))
+            return
         self.q.put(("scanners", scanners))
 
     # -- UI construction ---------------------------------------------------
@@ -225,7 +186,7 @@ class PhotoScanApp(tk.Tk):
         ttk.Label(top, text="Scanner:").pack(side="left")
         self.device_var = tk.StringVar()
         self.device_combo = ttk.Combobox(top, textvariable=self.device_var,
-                                         values=self.scanners, width=48,
+                                         values=[scanner.name for scanner in self.scanners], width=48,
                                          state="readonly")
         self.device_combo.pack(side="left", padx=(4, 12))
         if self.scanners:
@@ -411,11 +372,13 @@ class PhotoScanApp(tk.Tk):
             messagebox.showerror(APP_NAME, payload)
         elif kind == "scanners":
             self.scanners = payload
+            self.device_combo.config(values=[scanner.name for scanner in payload])
             if payload:
-                self.device_combo.config(values=payload)
-                self.device_var.set(payload[0])
+                self.device_combo.current(0)
             else:
                 self.device_var.set("(no scanners found)")
+        elif kind == "scanner_error":
+            self._set_status(f"Scanner discovery failed: {payload}")
         elif kind == "previews":
             self._show_thumbnails(payload)
 
@@ -457,10 +420,13 @@ class PhotoScanApp(tk.Tk):
     def on_scan(self):
         if self.busy:
             return
-        device = self.device_var.get()
-        if not self.scanners or device.startswith("(no"):
-            messagebox.showerror(APP_NAME, "No scanner available. Install/enable SANE first.")
+        selected = self.device_combo.current()
+        if not 0 <= selected < len(self.scanners):
+            hint = ("Check that the scanner has a Windows WIA driver."
+                    if sys.platform == "win32" else "Check that scanimage -L lists the scanner.")
+            messagebox.showerror(APP_NAME, f"No scanner available. {hint}")
             return
+        device = self.scanners[selected].device_id
         try:
             dpi = int(self.dpi_var.get())
         except ValueError:
@@ -552,8 +518,6 @@ class PhotoScanApp(tk.Tk):
 
 
 def main():
-    # Scanner discovery runs in a background thread (see __init__), so the
-    # window appears instantly even if scanimage -L is slow.
     app = PhotoScanApp([])
     app.mainloop()
 
