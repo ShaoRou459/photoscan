@@ -1,15 +1,22 @@
-function New-Property([int]$Id, $Value, [int]$Maximum = 0) {
-    [pscustomobject]@{ PropertyID = $Id; Value = $Value; SubTypeMax = $Maximum; IsReadOnly = $false }
+function New-Property([int]$Id, $Value, [int]$Maximum = 0, [int]$SubType = 0, $Values = @()) {
+    [pscustomobject]@{
+        PropertyID = $Id; Value = $Value; SubType = $SubType; SubTypeMax = $Maximum
+        SubTypeValues = $Values; IsReadOnly = $false
+    }
 }
 
 function New-FlatbedItem([bool]$Legacy) {
     $Properties = @(
-        (New-Property 6146 2), (New-Property 6147 150), (New-Property 6148 150),
+        (New-Property 6146 2),
+        (New-Property 6147 150 0 2 @(150, 300, 600)), (New-Property 6148 150 0 2 @(150, 300, 600)),
         (New-Property 6149 10), (New-Property 6150 10), (New-Property 6151 20 5000),
         (New-Property 6152 20 7000)
     )
     if (-not $Legacy) {
         $Properties += New-Property 4125 '{FB607B1F-43F3-488B-855B-FB703EC342A6}'
+    }
+    if ($env:PHOTOSCAN_TEST_MISSING_EXTENT -eq '1') {
+        $Properties = @($Properties | Where-Object PropertyID -ne 6152)
     }
     $Item = [pscustomobject]@{ Properties = $Properties; Legacy = $Legacy }
     $Item | Add-Member ScriptMethod Transfer {

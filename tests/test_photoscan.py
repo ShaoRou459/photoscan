@@ -19,6 +19,7 @@ import scanner
 
 ROOT = Path(__file__).resolve().parents[1]
 POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
+MODEL_SUBPATH = Path(".local/share/photoscan/models/face_detection_yunet.onnx")
 
 
 class ScannerTests(unittest.TestCase):
@@ -108,6 +109,11 @@ class ScannerTests(unittest.TestCase):
                         self.assertFalse(Path(transfer_path).parent.exists())
                 with self.assertRaisesRegex(RuntimeError, "unavailable"):
                     scanner.scan_to_image("missing scanner")
+                with self.assertRaisesRegex(RuntimeError, r"1200 DPI\. Supported: 150, 300, 600 DPI"):
+                    scanner.scan_to_image("flatbed {01}", dpi=1200)
+                with patch.dict(os.environ, PHOTOSCAN_TEST_MISSING_EXTENT="1"), \
+                        self.assertRaisesRegex(RuntimeError, "does not expose the scan area setting"):
+                    scanner.scan_to_image("flatbed {01}", dpi=600)
                 with patch.dict(os.environ, PHOTOSCAN_TEST_NO_SCANNERS="1"):
                     self.assertEqual(scanner.find_scanners(), [])
 
@@ -139,6 +145,10 @@ class PhotoTests(unittest.TestCase):
             original = landscape.read_bytes()
             output = base / "Résultats"
             model_home = Path(folder) / "Profil Épreuve"
+            cached_model = Path.home() / MODEL_SUBPATH
+            if cached_model.is_file():
+                (model_home / MODEL_SUBPATH).parent.mkdir(parents=True)
+                shutil.copy2(cached_model, model_home / MODEL_SUBPATH)
 
             def run(*args):
                 launcher = ("import runpy, sys; from pathlib import Path; "

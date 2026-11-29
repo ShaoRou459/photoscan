@@ -7,6 +7,25 @@ function Find-WiaProperty($Properties, [int]$Id) {
     }
 }
 
+function Get-RequiredProperty($Properties, [int]$Id, [string]$Setting) {
+    $Property = Find-WiaProperty $Properties $Id
+    if ($null -eq $Property) { throw "The WIA driver does not expose the $Setting setting." }
+    return $Property
+}
+
+function Assert-Supported($Property, [int]$Dpi) {
+    if ($Property.SubType -eq 2) {  # ListSubType
+        $Supported = @($Property.SubTypeValues | ForEach-Object { [int]$_ })
+        if ($Supported -notcontains $Dpi) {
+            throw "The scanner does not support $Dpi DPI. Supported: $($Supported -join ', ') DPI."
+        }
+    } elseif ($Property.SubType -eq 1) {  # RangeSubType
+        if ($Dpi -lt $Property.SubTypeMin -or $Dpi -gt $Property.SubTypeMax) {
+            throw "The scanner does not support $Dpi DPI. Supported: $($Property.SubTypeMin)-$($Property.SubTypeMax) DPI."
+        }
+    }
+}
+
 function Get-Flatbed($Device) {
     $LegacyItem = $null
     foreach ($Item in $Device.Items) {
@@ -40,10 +59,14 @@ function Read-Flatbed($Device, [int]$Dpi, [string]$OutputPath) {
     if ($null -ne $Intent -and -not $Intent.IsReadOnly) { $Intent.Value = 1 }  # Color
 
     # Set resolution and origin before querying the maximum extent in pixels.
-    foreach ($Id in 6147, 6148) { (Find-WiaProperty $Properties $Id).Value = $Dpi }
-    foreach ($Id in 6149, 6150) { (Find-WiaProperty $Properties $Id).Value = 0 }
+    foreach ($Id in 6147, 6148) {
+        $Resolution = Get-RequiredProperty $Properties $Id 'resolution'
+        Assert-Supported $Resolution $Dpi
+        $Resolution.Value = $Dpi
+    }
+    foreach ($Id in 6149, 6150) { (Get-RequiredProperty $Properties $Id 'scan origin').Value = 0 }
     foreach ($Id in 6151, 6152) {
-        $Extent = Find-WiaProperty $Properties $Id
+        $Extent = Get-RequiredProperty $Properties $Id 'scan area'
         $Extent.Value = [int]$Extent.SubTypeMax
     }
 

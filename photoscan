@@ -56,8 +56,6 @@ def get_orientation_ns():
         return _ORIENT_NS or None
     path = Path(__file__).resolve().with_name("photo-orient")
     if not path.is_file():
-        path = Path.home() / ".local/bin/photo-orient"
-    if not path.is_file():
         _ORIENT_NS = False
         return None
     try:

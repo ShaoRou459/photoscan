@@ -11,6 +11,10 @@ upside down. The standalone CLI can correct the orientation of existing files.
 Both tools require Python 3.11 or newer and run on Windows, macOS, and Linux.
 For the CLI alone, you can skip the scanner driver and Tkinter setup.
 
+Run both tools from a clone of this repository. `photoscan` loads
+`scanner.py`, `scan-wia.ps1`, and `photo-orient` from its own folder, so
+keep these files together if you copy the tools elsewhere.
+
 ### Windows (x64 and ARM64)
 
 Install Python for your CPU architecture with Tcl/Tk enabled. For the GUI,
@@ -57,7 +61,7 @@ the Python dependencies:
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install --only-binary=:all: -r requirements.txt
 ```
 
 The first time you use automatic rotation, the app or CLI downloads the
@@ -118,6 +122,8 @@ $ ./photo-orient ./scans --dry-run
 → landscape.jpg: would rotate 180° (score 2.8)
 ```
 
+![CLI: photo-orient dry run](screenshots/cli-demo.png)
+
 Keep personal photos outside the repository, or use the ignored
 `scans/` directory for local input and `output/` for GUI exports.
 
@@ -125,11 +131,21 @@ Keep personal photos outside the repository, or use the ignored
 
 ![Batch scanning and rotation flow](photoscan-flow.png)
 
+The editable source of the diagram is `photoscan-flow.excalidraw`.
+
 The GUI uses edges and contours to find photo-sized regions, then crops
 the photos and corrects small tilts. Auto-rotation scores all four
 orientations using face detection, sky color, vegetation, and brightness.
 When the scores are close or the image has few visual cues, the photo
 stays as-is. Review the results before saving.
+
+## Limitations
+
+- Photos with no faces and no clear sky/ground layout stay untouched.
+  The tool does not risk a wrong rotation.
+- The CLI reads image files at the top level of a folder only. It does
+  not scan subfolders.
+- Check old scans after auto-rotation. No detector is perfect.
 
 ## Tests
 
@@ -146,7 +162,19 @@ OpenCV Model Zoo under its
 
 ## Rotation algorithm reference
 
-We score all four orientations and rotate only when one wins by a clear
-margin. Sky color, vegetation, and brightness complement YuNet face
-detection, extending the first-detection approach from
-[Justin Guese's picture-rotation-fixer](https://github.com/JustinGuese/picture-rotation-fixer).
+The rotation tool was inspired by
+[picture-rotation-fixer](https://github.com/JustinGuese/picture-rotation-fixer)
+by Justin Guese. That project detects faces with a Haar cascade, and
+falls back to YOLOv8 object detection when no face is found.
+
+This project differs from that approach in three ways:
+
+- It scores all four rotations and selects the best one. The reference
+  project uses the first rotation where detection succeeds.
+- It uses the YuNet face detector. OpenCV 5 removed the Haar cascade
+  API, so the reference approach no longer works on current OpenCV.
+- It combines face, sky, vegetation, and brightness signals. The
+  reference project uses faces and objects only.
+
+The reference project is licensed under GPL-3.0. This project reuses
+its ideas, not its code.
