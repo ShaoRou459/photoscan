@@ -42,7 +42,7 @@ class ScannerTests(unittest.TestCase):
             subprocess.CompletedProcess([], 0, encoded, b""),
         ]
         for platform in ("linux", "darwin"):
-            with self.subTest(platform=platform), patch.object(scanner.sys, "platform", platform), \
+            with self.subTest(platform=platform), patch.object(scanner, "platform", platform), \
                     patch.object(scanner.subprocess, "run", side_effect=results) as command:
                 self.assertEqual([device.device_id for device in scanner.find_scanners()],
                                  ["airscan:0", "usb:0"])
@@ -54,7 +54,7 @@ class ScannerTests(unittest.TestCase):
                                  command.call_args_list[1].args[0][:-1])
 
     def test_sane_missing_backend_and_invalid_scan(self):
-        with patch.object(scanner.sys, "platform", "darwin"):
+        with patch.object(scanner, "platform", "darwin"):
             with patch.object(scanner.subprocess, "run", side_effect=FileNotFoundError):
                 self.assertEqual(scanner.find_scanners(), [])
             result = subprocess.CompletedProcess([], 0, b"garbled image", b"")
@@ -65,7 +65,7 @@ class ScannerTests(unittest.TestCase):
     def test_wia_discovery_arguments_and_duplicate_names(self):
         devices = [{"id": "ID1", "name": "Épreuve"}, {"id": "ID2", "name": "Épreuve"}]
         result = subprocess.CompletedProcess([], 0, json.dumps(devices, ensure_ascii=False), "")
-        with patch.object(scanner.sys, "platform", "win32"), \
+        with patch.object(scanner, "platform", "win32"), \
                 patch.object(scanner.subprocess, "run", return_value=result) as command:
             self.assertEqual(scanner.find_scanners(), [scanner.Scanner("ID1", "Épreuve [ID1]"),
                                                        scanner.Scanner("ID2", "Épreuve [ID2]")])
@@ -96,7 +96,7 @@ class ScannerTests(unittest.TestCase):
                 return real_run([POWERSHELL, "-NoProfile", "-NonInteractive", *host_flags,
                                  "-EncodedCommand", encoded], **options)
 
-            with patch.object(scanner.sys, "platform", "win32"), \
+            with patch.object(scanner, "platform", "win32"), \
                     patch.object(scanner.subprocess, "run", side_effect=run_mock_wia):
                 self.assertEqual(scanner.find_scanners(), [scanner.Scanner("flatbed {01}", "Épreuve"),
                                                            scanner.Scanner("legacy {02}", "Legacy scanner")])

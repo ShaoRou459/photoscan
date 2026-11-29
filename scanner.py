@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
+from sys import platform
 from tempfile import TemporaryDirectory
 
 import cv2
@@ -22,7 +22,7 @@ class Scanner:
 
 
 def find_scanners():
-    if sys.platform == "win32":
+    if platform == "win32":
         devices = json.loads(_run_wia("list", timeout=25))
         names = Counter(device["name"] for device in devices)
         scanners = []
@@ -82,7 +82,7 @@ def _scan_sane(device, dpi, timeout):
 
 def scan_to_image(device, dpi=300, timeout=180):
     """Read the selected flatbed into an OpenCV BGR image."""
-    if sys.platform == "win32":
+    if platform == "win32":
         with TemporaryDirectory(prefix="photoscan-") as folder:
             path = Path(folder) / "scan.bmp"
             _run_wia("scan", timeout=timeout, PHOTOSCAN_WIA_DEVICE=device,
